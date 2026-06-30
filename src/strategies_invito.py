@@ -114,7 +114,16 @@ class LeaderInvitation(InvitationStrategy):
     def should_start_election(
         self, ctx: ElectionContext, anomaly: AnomalyResult,
     ) -> bool:
-        return ctx.is_leader and anomaly.trigger is not None
+        if anomaly.trigger is None:
+            return False
+        # On a "split" the leader itself was lost, so the detecting node is
+        # by definition a non-leader.  The leaderless partition must elect a
+        # new leader, so any surviving member is allowed to start the round.
+        if anomaly.trigger == "split":
+            return True
+        # For the "merge" trigger keep the leader-only rule:
+        # both partitions still have a leader and only they negotiate.
+        return ctx.is_leader
 
     def build_election_message(self, ctx: ElectionContext) -> dict:
         total = sum(ctx.packets.values()) + sum(ctx.election_buffer.values())
