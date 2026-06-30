@@ -136,6 +136,10 @@ class ElectionMixin:
         # Metrics: per-election buffer snapshot
         self._current_election_event: Optional[ElectionEvent] = None
 
+        # Whether this node was the leader of its sub-swarm when the current
+        # election started — used by FROM_SUB_LEADERS collection mode.
+        self._was_sub_leader: bool = False
+
         # Predefined leader: highest ID will be set on first heartbeat exchange
         # (we can't know the max ID at init time, so we defer)
         self._leader_predefined: bool = False
@@ -309,6 +313,10 @@ class ElectionMixin:
         if self._election_in_progress:
             return  # already electing
 
+        # Snapshot leader status before clearing it — FROM_SUB_LEADERS uses this
+        # to decide whether this node should transfer data after the election.
+        self._was_sub_leader = self._is_leader
+
         self._election_in_progress = True
         self._received_alive = False
         self._election_start_time = self.provider.current_time()
@@ -341,6 +349,15 @@ class ElectionMixin:
         """Handle an incoming election message from a peer."""
         sender_id = raw["sender_id"]
         my_id = self.provider.get_id()
+
+        # If the reconciliation strategy tracks per-node packet counts
+        # (e.g. LeadershipReconciliation), feed the advertised count now.
+        if "packet_count" in raw and hasattr(
+            self.reconciliation_strategy, "record_candidate"
+        ):
+            self.reconciliation_strategy.record_candidate(
+                sender_id, raw["packet_count"]
+            )
 
         logging.debug(
             f"UAV {my_id} received election from {sender_id}"
@@ -464,11 +481,16 @@ class ElectionMixin:
                 # Every non-leader sends its data to the leader
                 self._transfer_data_to_leader(leader_id)
             elif collection == CollectionMode.FROM_SUB_LEADERS:
-                # Only former sub-swarm leaders send data
-                # (For now, in a simple topology every node was its own
-                # "sub-leader" after a split, so this behaves identically.
-                # Custom strategies can refine this with sub-swarm tracking.)
-                self._transfer_data_to_leader(leader_id)
+                # Only the node that was leading its sub-swarm before this
+                # election sends data.  Ordinary members keep their packets
+                # until the next reconciliation round.
+                if self._was_sub_leader:
+                    self._transfer_data_to_leader(leader_id)
+                else:
+                    logging.info(
+                        f"UAV {my_id} skipping data transfer "
+                        f"(was not sub-swarm leader)"
+                    )
 
     def _transfer_data_to_leader(self, leader_id: int) -> None:
         """Send all collected packets to the leader, then clear local buffer."""
